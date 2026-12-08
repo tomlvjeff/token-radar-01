@@ -106,6 +106,8 @@ tbody tr[data-selected="true"] { background: rgba(242, 177, 52, .1); }
 .steps li { margin-bottom: 7px; }
 .steps li b { display: block; font-weight: 600; }
 .steps .cost { color: var(--ink-dim); font-size: 13px; }
+.valuation-note { background: var(--bg-soft); border-left: 3px solid var(--accent); border-radius: 0 8px 8px 0; padding: 10px 12px; margin: 0 0 8px; font-size: 14px; line-height: 1.55; }
+.detail-section .valuation-note + .sub { margin: 0; }
 @media (max-width: 760px) {
   .lede { grid-template-columns: 1fr; }
   .equation { grid-template-columns: 1fr; }

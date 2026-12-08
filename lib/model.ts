@@ -126,6 +126,9 @@ export interface RadarRow {
   growth_multiplier: number;
   maturity_multiplier: number;
   on_watchlist: boolean;
+  note: string;
+  multiple_source: 'category' | 'global';
+  multiple_comps: number;
 }
 
 /** A live-token protocol: it already trades, so the board shows the market's own value. */
@@ -220,6 +223,60 @@ export function categoryMultiples(snapshot: Snapshot, model: ModelConstants = MO
 /** The multiple one category gets: its own when the snapshot computed one, else the global median. */
 export function multipleFor(category: string | null, multiples: Record<string, number>, global: number): number {
   return multiples[category ?? 'Other'] ?? global;
+}
+
+/** Where one row's category multiple came from: its own category's live-token comps, or the global median when the category has too few of them to stand on its own. */
+export interface MultipleSource {
+  multiple: number;
+  fromCategory: boolean;
+  comps: number;
+  category: string;
+}
+
+/** The multiple a category gets, with its provenance: its own median when the snapshot computed one from at least min_category_samples live-token protocols, else the global median. The sample count is the number of live ratios behind the category, even when the category fell back. */
+export function multipleSource(
+  category: string | null,
+  multiples: Record<string, number>,
+  samples: Record<string, number>,
+  global: number,
+  model: ModelConstants = MODEL,
+): MultipleSource {
+  const key = category ?? 'Other';
+  const comps = samples[key] ?? 0;
+  const own = multiples[key];
+  const fromCategory = comps >= model.min_category_samples && own !== undefined;
+  return { multiple: fromCategory ? own : global, fromCategory, comps, category: key };
+}
+
+/** A dollar amount in short form: $464.9M, $569K, $12. */
+export function fmtUsd(n: number): string {
+  if (Math.abs(n) >= 1e9) return `$${(n / 1e9).toFixed(1)}B`;
+  if (Math.abs(n) >= 1e6) return `$${(n / 1e6).toFixed(1)}M`;
+  if (Math.abs(n) >= 1e3) return `$${Math.round(n / 1e3)}K`;
+  return `$${Math.round(n)}`;
+}
+
+/**
+ * One sentence that says how a row's implied value was derived, in words a reader can check against the board: TVL times the multiple, times the growth and maturity multipliers. The multiple's basis names its source, so a reader can tell a category median from the global fallback at a glance.
+ */
+export function valuationNote(
+  row: BoardRow,
+  multiples: Record<string, number>,
+  samples: Record<string, number>,
+  global: number,
+  model: ModelConstants = MODEL,
+): string {
+  const src = multipleSource(row.category, multiples, samples, global, model);
+  const basis = src.fromCategory
+    ? `the median of ${src.comps} live ${src.category} protocols`
+    : `the global median across all live-token protocols (${src.comps} in this category, too few for its own)`;
+  const growth = row.model.growth_pct >= 0 ? `+${row.model.growth_pct}%` : `${row.model.growth_pct}%`;
+  const age = row.age_days === null ? 'age unknown' : `${row.age_days}d with no token`;
+  return (
+    `${row.name} is worth ${fmtUsd(row.implied_value_usd)} by the model: TVL ${fmtUsd(row.tvl_usd)} x ` +
+    `${src.multiple.toFixed(2)}x (${basis}) x growth ${row.model.growth_multiplier} (7d ${growth}) x ` +
+    `maturity ${row.model.maturity_multiplier} (${age}).`
+  );
 }
 
 /** The three multipliers and the implied value one protocol gets. */
@@ -455,8 +512,14 @@ export function liveRows(snapshot: Snapshot): LiveRow[] {
     }));
 }
 
-/** A board row's compact form for data.js. */
-export function radarRow(row: BoardRow): RadarRow {
+/** A board row's compact form for data.js, with the one-sentence derivation of its implied value. */
+export function radarRow(
+  row: BoardRow,
+  multiples: Record<string, number>,
+  samples: Record<string, number>,
+  global: number,
+): RadarRow {
+  const src = multipleSource(row.category, multiples, samples, global);
   return {
     rank: row.rank,
     slug: row.slug,
@@ -473,6 +536,9 @@ export function radarRow(row: BoardRow): RadarRow {
     growth_multiplier: row.model.growth_multiplier,
     maturity_multiplier: row.model.maturity_multiplier,
     on_watchlist: row.on_watchlist,
+    note: valuationNote(row, multiples, samples, global),
+    multiple_source: src.fromCategory ? 'category' : 'global',
+    multiple_comps: src.comps,
   };
 }
 
@@ -495,7 +561,7 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     board_size: board.length,
     early_size: early,
     live_size: live.length,
-    rows: board.map(radarRow),
+    rows: board.map((r) => radarRow(r, multiples, samples, global)),
     live,
   };
   return { board, radar };

@@ -373,6 +373,13 @@
       el('p', { class: 'sub', text: 'Model ' + DATA.model_version + ': the same function scores every protocol. The page recomputes this row as ' + fmtUsd(recomputed) + (recomputed === row.implied_value_usd ? ', the same number board.json carries.' : ', which differs from the board: the data would be stale.') + ' This is an estimate, not a price.' })
     ));
     dialog.appendChild(el('section', { class: 'detail-section' },
+      el('h3', { text: 'How this number was derived' }),
+      el('p', { class: 'valuation-note', text: row.note }),
+      el('p', { class: 'sub', text: row.multiple_source === 'category'
+        ? 'Multiple from this category\u2019s own live-token protocols: the median market-cap-to-TVL ratio of its live comps.'
+        : 'Multiple from the global median: too few live-token protocols in this category for a category of its own.' })
+    ));
+    dialog.appendChild(el('section', { class: 'detail-section' },
       el('h3', { text: 'Farm plan' }),
       el('ol', { class: 'steps' }, steps.map(function (s) {
         var at = s.indexOf(' Cost: ');
