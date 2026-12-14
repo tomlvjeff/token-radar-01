@@ -1,7 +1,8 @@
 // Token Radar's entry point (Node 22, standard library only).
 //
-// Reads the sealed snapshot at /input/snapshot.json (or --input <file|dir>), scores every rankable
-// pre-token protocol with the radar-2 model in lib/model.ts, writes the ranked board to
+// Reads the sealed snapshot at /input/snapshot.json (or --input <file|dir>), reconciles all of its
+// protocols into five buckets, scores every rankable pre-token protocol with the radar-3 model in
+// lib/model.ts (implied value, launch probability, farm cost and verdict), writes the ranked board to
 // /output/board.json, writes the dashboard's data to /output/data.js, copies this repository's
 // dashboard/ and screenshots/ to /output, and writes /output/dossier.json with the vendored make.fun
 // library, exactly as the gate rebuilds it.
@@ -89,6 +90,6 @@ writeFileSync(
 );
 
 process.stdout.write(
-  `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.early_size} early, ${radar.live_size} live set aside)\n` +
+  `token radar: ${snapshot.protocols.length} protocols reconciled, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.early_size} early, ${radar.live_size} live set aside), verdicts FARM ${radar.verdict_counts.FARM} / WATCH ${radar.verdict_counts.WATCH} / SKIP ${radar.verdict_counts.SKIP}, launch model holdout AUC ${radar.launch_model.auc} Brier ${radar.launch_model.brier}\n` +
     `token radar: wrote ${join(out, 'board.json')}, ${join(out, 'data.js')}, ${join(out, 'dashboard')} (${dashFiles.length} files), ${join(out, 'screenshots')} (${shots.length} images) and ${join(out, 'dossier.json')}\n`,
 );

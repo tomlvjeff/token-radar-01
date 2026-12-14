@@ -1,10 +1,17 @@
-// Token Radar's model, radar-2: one sealed snapshot in, one ranked board out.
+// Token Radar's model, radar-3: one sealed snapshot in, one ranked board out.
 //
 // The board ranks every protocol the snapshot records as pre-token that is not a wrapped, staked or
 // bridged product of a token that already trades. The watchlist is the floor: all 40 of its slugs are
 // covered, and the early radar adds the strict-rankable pre-token protocols below the $50M floor. The
 // twenty protocols above the floor that the watchlist leaves out are all sub-products of a parent
-// protocol (a curator, a prime desk, an international arm), so they are not ranked either.
+// protocol (a curator, a prime desk, an international arm), so they are not ranked either. Every one
+// of the snapshot's 758 protocols is accounted for in a reconciliation of five mutually exclusive
+// buckets that sum to the whole snapshot, so nothing is silently dropped.
+//
+// On top of the implied value, each row carries a launch probability from a logistic regression
+// trained on the snapshot itself (protocols that already have a token against pre-token ones, with a
+// deterministic holdout scored by AUC and Brier), the probability-weighted expected value, the farm
+// plan's total cash cost, and a FARM / WATCH / SKIP verdict derived from those numbers.
 //
 // Implied value is computed at run time from the snapshot's own numbers, never from a list of names:
 //
@@ -70,7 +77,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label: the dashboard names it. */
-export const MODEL_VERSION = 'radar-2';
+export const MODEL_VERSION = 'radar-3';
 
 /** How many live-token protocols the dashboard's Live token view carries, by market cap. */
 export const LIVE_ROWS = 24;
@@ -107,7 +114,20 @@ export interface BoardRow {
     age_days: number | null;
   };
   farm_steps: string[];
+  /** P(the protocol launches a token), from the snapshot-trained logistic regression, 0..1. */
+  launch_probability: number;
+  /** launch_probability x implied_value_usd, rounded: the probability-weighted value. */
+  expected_value_usd: number;
+  /** Cash the farm plan commits: capital plus every gas line in the steps. */
+  farm_total_cost_usd: number;
+  farm_capital_usd: number;
+  farm_gas_usd: number;
+  hold_days: number;
+  verdict: Verdict;
 }
+
+/** The farm verdict one row earns from its launch probability and expected value. */
+export type Verdict = 'FARM' | 'WATCH' | 'SKIP';
 
 /** A board row's compact form for data.js. */
 export interface RadarRow {
@@ -129,6 +149,35 @@ export interface RadarRow {
   note: string;
   multiple_source: 'category' | 'global';
   multiple_comps: number;
+  launch_probability: number;
+  expected_value_usd: number;
+  farm_total_cost_usd: number;
+  farm_capital_usd: number;
+  farm_gas_usd: number;
+  hold_days: number;
+  verdict: Verdict;
+}
+
+/** One line of the snapshot reconciliation: a mutually exclusive bucket every protocol falls into. */
+export interface ReconLine {
+  bucket: string;
+  count: number;
+  /** count / snapshot size, 0..1. */
+  share: number;
+  note: string;
+}
+
+/** The launch-probability model card: how it was trained and how it scored on held-out protocols. */
+export interface LaunchModelCard {
+  train_size: number;
+  holdout_size: number;
+  /** Share of holdout protocols that already have a token: the no-model baseline. */
+  holdout_base_rate: number;
+  auc: number;
+  brier: number;
+  /** Brier score of always predicting the base rate, for comparison. */
+  brier_base_rate: number;
+  features: { name: string; weight: number }[];
 }
 
 /** A live-token protocol: it already trades, so the board shows the market's own value. */
@@ -156,6 +205,10 @@ export interface RadarData {
   board_size: number;
   early_size: number;
   live_size: number;
+  snapshot_size: number;
+  reconciliation: ReconLine[];
+  launch_model: LaunchModelCard;
+  verdict_counts: { FARM: number; WATCH: number; SKIP: number };
   rows: RadarRow[];
   live: LiveRow[];
 }
@@ -275,7 +328,10 @@ export function valuationNote(
   return (
     `${row.name} is worth ${fmtUsd(row.implied_value_usd)} by the model: TVL ${fmtUsd(row.tvl_usd)} x ` +
     `${src.multiple.toFixed(2)}x (${basis}) x growth ${row.model.growth_multiplier} (7d ${growth}) x ` +
-    `maturity ${row.model.maturity_multiplier} (${age}).`
+    `maturity ${row.model.maturity_multiplier} (${age}). ` +
+    `Launch probability ${Math.round(row.launch_probability * 100)}% from the snapshot-trained model, ` +
+    `so the probability-weighted value is ${fmtUsd(row.expected_value_usd)} against a farm cost of ` +
+    `$${row.farm_total_cost_usd} over ${row.hold_days} days: verdict ${row.verdict}.`
   );
 }
 
@@ -335,7 +391,11 @@ function bySlug(protocols: SnapshotProtocol[]): Map<string, SnapshotProtocol> {
 const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
 
 /** The protocols the board ranks, strongest first, with ranks 1..n. */
-export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): BoardRow[] {
+export function buildBoard(
+  snapshot: Snapshot,
+  model: ModelConstants = MODEL,
+  launch: LaunchModel = trainLaunchModel(snapshot),
+): BoardRow[] {
   const index = bySlug(snapshot.protocols);
   const { multiples, global } = categoryMultiples(snapshot, model);
   const chosen = new Map<string, SnapshotProtocol>();
@@ -359,7 +419,11 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
   });
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
   const watchlist = new Set(snapshot.watchlist);
-  return scored.map((s, i) => ({
+  return scored.map((s, i) => {
+    const probability = round4(launch.probability(s.p));
+    const expected = Math.round(probability * s.implied);
+    const cost = farmCost(s.p, s.age);
+    return {
     rank: i + 1,
     slug: s.p.slug,
     name: s.p.name,
@@ -383,7 +447,15 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
       age_days: s.age,
     },
     farm_steps: farmSteps(s.p, s.age).map(stepText),
-  }));
+    launch_probability: probability,
+    expected_value_usd: expected,
+    farm_total_cost_usd: cost.total,
+    farm_capital_usd: cost.capital,
+    farm_gas_usd: cost.gas,
+    hold_days: cost.hold_days,
+    verdict: verdictFor(probability, expected),
+    };
+  });
 }
 
 /** A step as one string: its action, then its cost and time, within the gate's 20..600 characters. */
@@ -495,6 +567,194 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   ];
 }
 
+/**
+ * What one farm plan costs in cash, summed from the same numbers its steps state: the capital the
+ * position commits, the first transaction's gas, the setup gas, and $2 of weekly activity gas across
+ * the hold. The capital is committed, not spent, and usually recoverable; the gas is gone either way.
+ */
+export function farmCost(p: SnapshotProtocol, age: number | null): { capital: number; gas: number; total: number; hold_days: number } {
+  const capital = capitalFor(p);
+  const hold = holdDaysFor(age);
+  const gas = 3 + (capital >= 150 ? 8 : 4) + 2 * Math.ceil(hold / 7);
+  return { capital, gas, total: capital + gas, hold_days: hold };
+}
+
+/**
+ * The verdict rule, stated once and applied to every row alike. FARM needs both a launch the model
+ * rates more likely than not-ish (>= 0.45) and at least $5M of probability-weighted value; WATCH
+ * keeps rows that clear either bar; SKIP is the rest, where tying up capital and weekly gas for the
+ * hold is not justified by the weighted value. The cash cost is small next to these values, so the
+ * rule turns on probability and weighted value, with the cost shown beside every verdict.
+ */
+export function verdictFor(probability: number, expectedValueUsd: number): Verdict {
+  if (probability >= 0.45 && expectedValueUsd >= 5_000_000) return 'FARM';
+  if (probability >= 0.3 || expectedValueUsd >= 5_000_000) return 'WATCH';
+  return 'SKIP';
+}
+
+/**
+ * The reconciliation: every protocol in the snapshot in exactly one bucket, classified by the same
+ * rules that build the board, so the buckets sum to the snapshot size and nothing is silently
+ * dropped. The board is two buckets (watchlist, early radar); the rest are set aside for a stated
+ * reason: a token already trades, the protocol is a wrapped / staked / bridged / versioned /
+ * exchange product, or it is rankable and above the floor but the watchlist leaves it out.
+ */
+export function reconciliation(snapshot: Snapshot, board: BoardRow[]): ReconLine[] {
+  const watchlist = new Set(snapshot.watchlist);
+  const onBoard = new Set(board.map((r) => r.slug));
+  const floor = fmtUsd(snapshot.floor_usd);
+  const buckets: { bucket: string; note: string; count: number }[] = [
+    { bucket: 'On the board: watchlist', note: `Pre-token and on the house watchlist; all ${snapshot.watchlist.length} covered, none dropped.`, count: 0 },
+    { bucket: 'On the board: early radar', note: `Strict-rankable pre-token protocols below the ${floor} floor, scored before they reach it.`, count: 0 },
+    { bucket: 'Already has a token', note: 'A market cap, a CoinGecko id or a symbol is on record. Set aside and never scored; the live view shows the market\u2019s own value.', count: 0 },
+    { bucket: 'Pre-token, excluded product type', note: 'Wrapped, staked, bridged, versioned or exchange products of tokens that already trade, so a launch of their own is not the event being ranked.', count: 0 },
+    { bucket: 'Pre-token, above the floor, not on the watchlist', note: `Rankable and at or above the ${floor} floor, but the house watchlist leaves them out: sub-products of a parent protocol.`, count: 0 },
+  ];
+  for (const p of snapshot.protocols) {
+    if (watchlist.has(p.slug) && onBoard.has(p.slug)) buckets[0]!.count++;
+    else if (onBoard.has(p.slug)) buckets[1]!.count++;
+    else if (!isPreToken(p)) buckets[2]!.count++;
+    else if (isRankable(p)) buckets[4]!.count++;
+    else buckets[3]!.count++;
+  }
+  const total = buckets.reduce((n, b) => n + b.count, 0);
+  if (total !== snapshot.protocols.length) {
+    throw new SnapshotError(`reconciliation counts ${total} of ${snapshot.protocols.length} protocols`);
+  }
+  return buckets.map((b) => ({
+    bucket: b.bucket,
+    count: b.count,
+    share: round4(b.count / snapshot.protocols.length),
+    note: b.note,
+  }));
+}
+
+/** The launch model's feature names, in the order the feature vector carries them. */
+const LAUNCH_FEATURES = [
+  'log10 TVL',
+  'age in years (capped at 5)',
+  'listing date unknown',
+  '7d change (clamped)',
+  'chains listed (capped at 10)',
+  'bridge / staking / exchange category',
+  'category launch rate in the training split',
+];
+
+/** A trained launch model: its card for the dashboard, and the probability function for board rows. */
+export interface LaunchModel {
+  card: LaunchModelCard;
+  probability: (p: SnapshotProtocol) => number;
+}
+
+/**
+ * Train the launch-probability model on the snapshot itself. The label is whether a protocol already
+ * has a token on record; the features are only fields both classes carry. Protocols are sorted by
+ * slug and every fifth one is held out, so the split is deterministic and the holdout score is
+ * honest: the category launch rate and the feature standardization are computed on the training
+ * split alone. Logistic regression by full-batch gradient descent, fixed step and iteration count,
+ * light L2 on the weights, so two runs train the identical model.
+ *
+ * Read the probability for what it is: how much a pre-token protocol resembles the snapshot's
+ * protocols that already launched, cross-sectionally. It is not a hazard rate and not a promise.
+ */
+export function trainLaunchModel(snapshot: Snapshot): LaunchModel {
+  const sorted = [...snapshot.protocols].sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
+  const train = sorted.filter((_, i) => i % 5 !== 4);
+  const holdout = sorted.filter((_, i) => i % 5 === 4);
+  const label = (p: SnapshotProtocol): number => (isPreToken(p) ? 0 : 1);
+
+  // Category launch rate from the training split only, smoothed toward the training base rate so a
+  // category with two protocols cannot claim certainty.
+  const trainBase = train.reduce((n, p) => n + label(p), 0) / train.length;
+  const byCategory = new Map<string, { launched: number; total: number }>();
+  for (const p of train) {
+    const key = p.category ?? 'Other';
+    const entry = byCategory.get(key) ?? { launched: 0, total: 0 };
+    entry.launched += label(p);
+    entry.total++;
+    byCategory.set(key, entry);
+  }
+  const categoryRate = (category: string | null): number => {
+    const entry = byCategory.get(category ?? 'Other');
+    if (entry === undefined) return trainBase;
+    return (entry.launched + 10 * trainBase) / (entry.total + 10);
+  };
+
+  const features = (p: SnapshotProtocol): number[] => {
+    const age = ageDays(snapshot.as_of, p.listed_at);
+    return [
+      Math.log10(Math.max(p.tvl_usd, 1)),
+      age === null ? 1 : Math.min(age, 1825) / 365,
+      age === null ? 1 : 0,
+      Math.min(120, Math.max(-60, finite(p.change_7d, 0))) / 100,
+      Math.min(p.chains.length, 10),
+      p.category !== null && EXCLUDED_CATEGORIES.has(p.category) ? 1 : 0,
+      categoryRate(p.category),
+    ];
+  };
+
+  const trainX = train.map(features);
+  const trainY = train.map(label);
+  const dims = LAUNCH_FEATURES.length;
+  const mean = Array.from({ length: dims }, (_, j) => trainX.reduce((n, r) => n + r[j]!, 0) / trainX.length);
+  const sd = Array.from({ length: dims }, (_, j) => {
+    const variance = trainX.reduce((n, r) => n + (r[j]! - mean[j]!) ** 2, 0) / trainX.length;
+    return Math.sqrt(variance) || 1;
+  });
+  const standardize = (row: number[]): number[] => [1, ...row.map((v, j) => (v - mean[j]!) / sd[j]!)];
+  const design = trainX.map(standardize);
+
+  // Full-batch gradient descent: fixed learning rate, fixed iterations, no randomness anywhere.
+  const weights = new Array<number>(dims + 1).fill(0);
+  const learningRate = 0.5;
+  const iterations = 2000;
+  const l2 = 1.0;
+  for (let step = 0; step < iterations; step++) {
+    const gradient = new Array<number>(dims + 1).fill(0);
+    for (let i = 0; i < design.length; i++) {
+      const row = design[i]!;
+      let z = 0;
+      for (let j = 0; j <= dims; j++) z += weights[j]! * row[j]!;
+      const error = 1 / (1 + Math.exp(-z)) - trainY[i]!;
+      for (let j = 0; j <= dims; j++) gradient[j]! += error * row[j]!;
+    }
+    for (let j = 0; j <= dims; j++) {
+      const penalty = j === 0 ? 0 : (l2 * weights[j]!) / design.length;
+      weights[j]! -= learningRate * (gradient[j]! / design.length + penalty);
+    }
+  }
+
+  const probability = (p: SnapshotProtocol): number => {
+    const row = standardize(features(p));
+    let z = 0;
+    for (let j = 0; j <= dims; j++) z += weights[j]! * row[j]!;
+    return 1 / (1 + Math.exp(-z));
+  };
+
+  // Holdout scoring: AUC by pairwise comparison with ties at half credit, Brier as mean squared
+  // error, and the base-rate Brier the model has to beat to be worth anything.
+  const scored = holdout.map((p) => ({ p: probability(p), y: label(p) }));
+  const positives = scored.filter((s) => s.y === 1);
+  const negatives = scored.filter((s) => s.y === 0);
+  let wins = 0;
+  for (const pos of positives) {
+    for (const neg of negatives) {
+      wins += pos.p > neg.p ? 1 : pos.p === neg.p ? 0.5 : 0;
+    }
+  }
+  const baseRate = positives.length / scored.length;
+  const card: LaunchModelCard = {
+    train_size: train.length,
+    holdout_size: holdout.length,
+    holdout_base_rate: round4(baseRate),
+    auc: round4(wins / (positives.length * negatives.length)),
+    brier: round4(scored.reduce((n, s) => n + (s.p - s.y) ** 2, 0) / scored.length),
+    brier_base_rate: round4(baseRate * (1 - baseRate)),
+    features: LAUNCH_FEATURES.map((name, j) => ({ name, weight: Math.round(weights[j + 1]! * 1000) / 1000 })),
+  };
+  return { card, probability };
+}
+
 /** The live-token protocols, by market cap, for the dashboard's Live token view. */
 export function liveRows(snapshot: Snapshot): LiveRow[] {
   return snapshot.protocols
@@ -539,15 +799,25 @@ export function radarRow(
     note: valuationNote(row, multiples, samples, global),
     multiple_source: src.fromCategory ? 'category' : 'global',
     multiple_comps: src.comps,
+    launch_probability: row.launch_probability,
+    expected_value_usd: row.expected_value_usd,
+    farm_total_cost_usd: row.farm_total_cost_usd,
+    farm_capital_usd: row.farm_capital_usd,
+    farm_gas_usd: row.farm_gas_usd,
+    hold_days: row.hold_days,
+    verdict: row.verdict,
   };
 }
 
 /** Everything the dashboard renders, from the snapshot. */
 export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): { board: BoardRow[]; radar: RadarData } {
-  const board = buildBoard(snapshot, model);
+  const launch = trainLaunchModel(snapshot);
+  const board = buildBoard(snapshot, model, launch);
   const { multiples, samples, global } = categoryMultiples(snapshot, model);
   const live = liveRows(snapshot);
   const early = board.filter((r) => !r.on_watchlist).length;
+  const verdictCounts = { FARM: 0, WATCH: 0, SKIP: 0 };
+  for (const row of board) verdictCounts[row.verdict]++;
   const radar: RadarData = {
     as_of: snapshot.as_of,
     source: snapshot.source,
@@ -561,6 +831,10 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     board_size: board.length,
     early_size: early,
     live_size: live.length,
+    snapshot_size: snapshot.protocols.length,
+    reconciliation: reconciliation(snapshot, board),
+    launch_model: launch.card,
+    verdict_counts: verdictCounts,
     rows: board.map((r) => radarRow(r, multiples, samples, global)),
     live,
   };

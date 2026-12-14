@@ -108,6 +108,21 @@ tbody tr[data-selected="true"] { background: rgba(242, 177, 52, .1); }
 .steps .cost { color: var(--ink-dim); font-size: 13px; }
 .valuation-note { background: var(--bg-soft); border-left: 3px solid var(--accent); border-radius: 0 8px 8px 0; padding: 10px 12px; margin: 0 0 8px; font-size: 14px; line-height: 1.55; }
 .detail-section .valuation-note + .sub { margin: 0; }
+.cover { padding: 16px 18px 12px; }
+.cover h2 { margin: 0 0 6px; font-size: 17px; }
+.cover p { margin: 0 0 10px; }
+.recon-table { font-size: 13px; margin-bottom: 10px; }
+.recon-table td, .recon-table th { padding: 6px 8px; vertical-align: top; }
+.recon-table td:first-child { width: 30%; font-weight: 600; }
+.recon-table .sub { font-size: 12px; }
+.verdict-line { margin: 0 0 4px; line-height: 1.7; }
+.status.verdict-farm { background: rgba(76, 195, 138, .16); border-color: rgba(76, 195, 138, .55); color: var(--good); font-weight: 700; }
+.status.verdict-watch { background: rgba(242, 177, 52, .16); border-color: rgba(242, 177, 52, .5); color: var(--accent); font-weight: 700; }
+.status.verdict-skip { background: var(--chip); border-color: var(--panel-line); color: var(--ink-faint); font-weight: 600; }
+.implied .bar.prob i { background: var(--good); }
+.launch-card { margin-top: 18px; }
+.launch-facts { grid-template-columns: repeat(4, 1fr); margin-bottom: 12px; }
+@media (max-width: 760px) { .launch-facts { grid-template-columns: 1fr 1fr; } }
 @media (max-width: 760px) {
   .lede { grid-template-columns: 1fr; }
   .equation { grid-template-columns: 1fr; }

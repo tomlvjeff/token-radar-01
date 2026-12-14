@@ -1,8 +1,9 @@
 // Token Radar's plain dashboard. It reads window.RADAR (written beside dashboard/ by main.ts) and
-// renders the ranked board, a filterable table, a per-protocol detail dialog with the model's own
-// inputs and the protocol's farm plan, and the live-token view. No network: every byte it shows is
-// in data.js. The page recomputes each row's implied value from the snapshot figures and the
-// category multiples, so the number on screen and the number in board.json are the same arithmetic.
+// renders the cover reconciliation of all 758 snapshot protocols, the ranked board with each row's
+// launch probability and farm verdict, a filterable table, a per-protocol detail dialog with the
+// model's own inputs and the protocol's farm plan, and the live-token view. No network: every byte
+// it shows is in data.js. The page recomputes each row's implied value from the snapshot figures and
+// the category multiples, so the number on screen and the number in board.json are the same arithmetic.
 (function () {
   'use strict';
 
@@ -173,6 +174,8 @@
       else if (key === 'growth') { av = a.change_7d === null ? -Infinity : a.change_7d; bv = b.change_7d === null ? -Infinity : b.change_7d; }
       else if (key === 'age') { av = a.age_days === null ? Infinity : a.age_days; bv = b.age_days === null ? Infinity : b.age_days; }
       else if (key === 'multiple') { av = a.multiple; bv = b.multiple; }
+      else if (key === 'prob') { av = a.launch_probability; bv = b.launch_probability; }
+      else if (key === 'expected') { av = a.expected_value_usd; bv = b.expected_value_usd; }
       else { av = a.implied_value_usd; bv = b.implied_value_usd; }
       if (av < bv) return -state.dir;
       if (av > bv) return state.dir;
@@ -195,13 +198,49 @@
     return el('section', { class: 'lede' },
       el('div', null,
         el('h1', { text: DATA.watchlist_size + ' watchlist protocols, ranked by implied value' }),
-        el('p', { text: 'The watchlist is the floor: every protocol with at least $' + Math.round(DATA.floor_usd / 1e6) + 'M of TVL and no token on record. The early radar adds ' + DATA.early_size + ' pre-token protocols below that floor. Implied value is a model, not a promise: it says what a token would be worth if the protocol launched one today.' })
+        el('p', { text: 'The watchlist is the floor: every protocol with at least $' + Math.round(DATA.floor_usd / 1e6) + 'M of TVL and no token on record. The early radar adds ' + DATA.early_size + ' pre-token protocols below that floor. Each row also carries a launch probability from a model trained on this snapshot, its probability-weighted value, the farm plan\u2019s cash cost, and a FARM / WATCH / SKIP verdict. Implied value is a model, not a promise: it says what a token would be worth if the protocol launched one today.' })
       ),
       el('div', { class: 'facts' },
         el('div', { class: 'fact' }, el('span', { text: 'Watchlist covered' }), el('b', { text: DATA.watchlist_size + ' / ' + DATA.watchlist_size })),
         el('div', { class: 'fact' }, el('span', { text: 'Pre-token rows scored' }), el('b', { text: String(DATA.board_size) })),
-        el('div', { class: 'fact' }, el('span', { text: 'Early rows below the floor' }), el('b', { text: String(DATA.early_size) })),
-        el('div', { class: 'fact' }, el('span', { text: 'Live-token protocols set aside' }), el('b', { text: String(DATA.live_size) }))
+        el('div', { class: 'fact' }, el('span', { text: 'Snapshot protocols reconciled' }), el('b', { text: DATA.snapshot_size + ' / ' + DATA.snapshot_size })),
+        el('div', { class: 'fact' }, el('span', { text: 'Launch model holdout AUC' }), el('b', { text: DATA.launch_model.auc.toFixed(2) }))
+      )
+    );
+  }
+
+  // The cover: every protocol in the snapshot in exactly one bucket, so the board's 178 rows and the
+  // 580 set aside add up to the whole snapshot with a stated reason for each exclusion.
+  function coverPanel() {
+    var v = DATA.verdict_counts;
+    var costs = DATA.rows.map(function (r) { return r.farm_total_cost_usd; });
+    var costRange = '$' + Math.min.apply(null, costs) + ' to $' + Math.max.apply(null, costs);
+    return el('section', { class: 'panel cover' },
+      el('h2', { text: 'All ' + DATA.snapshot_size + ' protocols accounted for' }),
+      el('p', { class: 'sub', text: 'Five mutually exclusive buckets, classified by the same rules that build the board. They sum to the whole snapshot: nothing is silently dropped.' }),
+      el('table', { class: 'recon-table' },
+        el('thead', null, el('tr', null,
+          el('th', { scope: 'col', text: 'Bucket' }),
+          el('th', { scope: 'col', text: 'Protocols' }),
+          el('th', { scope: 'col', text: 'Share' }),
+          el('th', { scope: 'col', text: 'Why' })
+        )),
+        el('tbody', null, DATA.reconciliation.map(function (line) {
+          return el('tr', null,
+            el('td', { text: line.bucket }),
+            el('td', { class: 'num', text: String(line.count) }),
+            el('td', { class: 'num', text: Math.round(line.share * 100) + '%' }),
+            el('td', { class: 'sub', text: line.note })
+          );
+        }))
+      ),
+      el('p', { class: 'verdict-line' },
+        el('span', { class: 'status verdict-farm', text: 'FARM ' + v.FARM }),
+        ' ',
+        el('span', { class: 'status verdict-watch', text: 'WATCH ' + v.WATCH }),
+        ' ',
+        el('span', { class: 'status verdict-skip', text: 'SKIP ' + v.SKIP }),
+        el('span', { class: 'sub', text: '  Verdicts across the ' + DATA.board_size + ' board rows: FARM needs launch probability at least 45% and at least $5M of probability-weighted value; WATCH clears either bar; SKIP clears neither. Farm cost per row runs ' + costRange + ' of committed capital and gas.' })
       )
     );
   }
@@ -260,7 +299,7 @@
         el('td', { class: 'num', text: String(r.rank) }),
         el('td', null, el('div', { class: 'name' },
           el('b', { text: r.name }),
-          el('span', { class: 'sub', text: (r.category || 'Other') + ' on ' + (r.chains && r.chains.length ? r.chains.slice(0, 2).join(', ') : 'an unnamed chain') })
+          el('span', { class: 'sub', text: (r.category || 'Other') + ' on ' + (r.chains && r.chains.length ? r.chains.slice(0, 2).join(', ') : 'an unnamed chain') + ' · ' + (r.on_watchlist ? 'watchlist' : 'early') })
         )),
         el('td', { class: 'num', text: fmtUsd(r.tvl_usd) }),
         el('td', { class: 'num ' + growthClass, text: growth }),
@@ -270,14 +309,19 @@
           el('div', { class: 'bar', 'aria-hidden': 'true' }, el('i', { style: 'width:' + Math.max(3, Math.round((r.implied_value_usd / max) * 100)) + '%' })),
           el('span', { class: 'num', text: fmtUsd(r.implied_value_usd) })
         )),
-        el('td', null, el('span', { class: 'status' + (r.on_watchlist ? ' watch' : ''), text: r.on_watchlist ? 'watchlist' : 'early' }))
+        el('td', null, el('div', { class: 'implied' },
+          el('div', { class: 'bar prob', 'aria-hidden': 'true' }, el('i', { style: 'width:' + Math.max(3, Math.round(r.launch_probability * 100)) + '%' })),
+          el('span', { class: 'num', text: Math.round(r.launch_probability * 100) + '%' })
+        )),
+        el('td', { class: 'num', text: fmtUsd(r.expected_value_usd) }),
+        el('td', null, el('span', { class: 'status verdict-' + r.verdict.toLowerCase(), text: r.verdict }))
       );
       tbody.appendChild(tr);
     });
     return el('div', { class: 'panel' },
       el('div', { class: 'table-wrap' },
         el('table', null,
-          el('caption', { class: 'sub', text: 'Pre-token protocols, strongest implied value first. Select a row for its model and farm plan.' }),
+          el('caption', { class: 'sub', text: 'Pre-token protocols, strongest implied value first, with launch probability, probability-weighted value and farm verdict. Select a row for its model and farm plan.' }),
           el('thead', null, el('tr', null,
             sortHeader('implied', 'Rank'),
             sortHeader('name', 'Protocol'),
@@ -286,7 +330,9 @@
             sortHeader('age', 'Age'),
             sortHeader('multiple', 'Multiple'),
             sortHeader('implied', 'Implied value'),
-            el('th', { scope: 'col', text: 'Token' })
+            sortHeader('prob', 'Launch prob.'),
+            sortHeader('expected', 'Weighted value'),
+            el('th', { scope: 'col', text: 'Verdict' })
           )),
           tbody
         )
@@ -336,7 +382,32 @@
           return el('tr', null, el('td', { text: c }), el('td', { class: 'num', text: DATA.multiples[c].toFixed(2) + 'x' }), el('td', { class: 'num', text: n >= DATA.model.min_category_samples ? String(n) : String(n) + ' (global)' }));
         }))
       ),
-      el('p', { class: 'sub', text: 'Left out on purpose: wrapped, staked and bridged products of tokens that already trade, versioned pools, exchanges, and the parent protocols\u2019 sub-products above the floor. A protocol here records no token; that is what its record says, never proof it has none.' })
+      el('p', { class: 'sub', text: 'Left out on purpose: wrapped, staked and bridged products of tokens that already trade, versioned pools, exchanges, and the parent protocols\u2019 sub-products above the floor. A protocol here records no token; that is what its record says, never proof it has none.' }),
+      launchModelPanel(),
+      el('h2', { text: 'Farm verdicts, with the cost attached' }),
+      el('p', { class: 'sub', text: 'Every row\u2019s farm plan states its capital, its setup gas and its weekly activity gas; the board sums them into one cash cost (capital committed, usually recoverable, plus gas that is gone either way). The verdict turns on launch probability and probability-weighted value, because the cost is small beside them: FARM when probability is at least 45% and weighted value at least $5M, WATCH when either bar clears, SKIP when neither does. A SKIP row is not a bad protocol; it is one where tying up capital and weekly gas for the hold is not justified by the weighted value.' })
+    );
+  }
+
+  // The launch model card: trained on the snapshot itself, scored on protocols it never trained on.
+  function launchModelPanel() {
+    var card = DATA.launch_model;
+    return el('div', { class: 'launch-card' },
+      el('h2', { text: 'Launch probability, trained and held out on this snapshot' }),
+      el('p', { class: 'sub', text: 'A logistic regression learns what separates the snapshot\u2019s protocols that already have a token from the pre-token ones, using only fields both classes carry. Protocols are sorted by slug and every fifth one is held out (' + card.holdout_size + ' of ' + DATA.snapshot_size + '); the category launch rate and the feature standardization come from the training split alone, so the holdout score is honest. Training is deterministic: fixed step, fixed iterations, no randomness.' }),
+      el('div', { class: 'facts launch-facts' },
+        el('div', { class: 'fact' }, el('span', { text: 'Holdout AUC' }), el('b', { text: card.auc.toFixed(3) })),
+        el('div', { class: 'fact' }, el('span', { text: 'Holdout Brier' }), el('b', { text: card.brier.toFixed(3) })),
+        el('div', { class: 'fact' }, el('span', { text: 'Base-rate Brier' }), el('b', { text: card.brier_base_rate.toFixed(3) })),
+        el('div', { class: 'fact' }, el('span', { text: 'Holdout already launched' }), el('b', { text: Math.round(card.holdout_base_rate * 100) + '%' }))
+      ),
+      el('table', { class: 'mult-table' },
+        el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Feature' }), el('th', { scope: 'col', text: 'Standardized weight' }))),
+        el('tbody', null, card.features.map(function (f) {
+          return el('tr', null, el('td', { text: f.name }), el('td', { class: 'num ' + (f.weight >= 0 ? 'pos' : 'neg'), text: (f.weight >= 0 ? '+' : '') + f.weight.toFixed(3) }));
+        }))
+      ),
+      el('p', { class: 'sub', text: 'Calibration, plainly: the Brier score beats always predicting the base rate, and the AUC says a launched protocol outranks a pre-token one about ' + Math.round(card.auc * 100) + ' times in 100 on held-out data. Read a row\u2019s probability as how much it resembles protocols that already launched, cross-sectionally: it is not a hazard rate, not a date, and not a promise. Age is time since first listing, the best record the snapshot carries; a protocol whose listing date is missing gets its own flag rather than a made-up age.' })
     );
   }
 
@@ -368,7 +439,11 @@
         el('div', null, el('span', { text: 'Category multiple' }), el('b', { class: 'num', text: row.multiple.toFixed(2) + 'x' })),
         el('div', null, el('span', { text: 'Growth multiplier' }), el('b', { class: 'num', text: String(row.growth_multiplier) })),
         el('div', null, el('span', { text: 'Maturity multiplier' }), el('b', { class: 'num', text: String(row.maturity_multiplier) })),
-        el('div', null, el('span', { text: 'Implied value' }), el('b', { class: 'num', text: fmtUsd(row.implied_value_usd) }))
+        el('div', null, el('span', { text: 'Implied value' }), el('b', { class: 'num', text: fmtUsd(row.implied_value_usd) })),
+        el('div', null, el('span', { text: 'Launch probability' }), el('b', { class: 'num', text: Math.round(row.launch_probability * 100) + '%' })),
+        el('div', null, el('span', { text: 'Weighted value' }), el('b', { class: 'num', text: fmtUsd(row.expected_value_usd) })),
+        el('div', null, el('span', { text: 'Farm cost' }), el('b', { class: 'num', text: '$' + row.farm_total_cost_usd + ' over ' + row.hold_days + 'd' })),
+        el('div', null, el('span', { text: 'Verdict' }), el('b', null, el('span', { class: 'status verdict-' + row.verdict.toLowerCase(), text: row.verdict })))
       ),
       el('p', { class: 'sub', text: 'Model ' + DATA.model_version + ': the same function scores every protocol. The page recomputes this row as ' + fmtUsd(recomputed) + (recomputed === row.implied_value_usd ? ', the same number board.json carries.' : ', which differs from the board: the data would be stale.') + ' This is an estimate, not a price.' })
     ));
@@ -381,6 +456,7 @@
     ));
     dialog.appendChild(el('section', { class: 'detail-section' },
       el('h3', { text: 'Farm plan' }),
+      el('p', { class: 'sub', text: 'Total cash cost $' + row.farm_total_cost_usd + ': $' + row.farm_capital_usd + ' of capital committed for at least ' + row.hold_days + ' days plus $' + row.farm_gas_usd + ' of gas across setup and weekly activity. Verdict ' + row.verdict + ' by the rule on the cover: probability ' + Math.round(row.launch_probability * 100) + '%, weighted value ' + fmtUsd(row.expected_value_usd) + '.' }),
       el('ol', { class: 'steps' }, steps.map(function (s) {
         var at = s.indexOf(' Cost: ');
         var action = at >= 0 ? s.slice(0, at) : s;
@@ -400,6 +476,7 @@
     var shell = el('div', { class: 'shell' });
     shell.appendChild(header());
     shell.appendChild(lede());
+    shell.appendChild(coverPanel());
     shell.appendChild(controls());
     shell.appendChild(state.tab === 'pre-token' ? boardTable() : liveTable());
     if (state.tab === 'pre-token') shell.appendChild(modelPanel());
